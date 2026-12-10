@@ -1,0 +1,12 @@
+{
+  "name": "Multimodal AI Vision Assistant",
+  "description": "An AI assistant that uses your camera, microphone, and screen sharing to see what you see, listen to your questions, and provide real-time explanations and information. It also features a text-based chat with search-grounded answers for up-to-date knowledge.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "display-capture"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
