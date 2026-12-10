@@ -1,5 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 
+export type GeminiApiVersion = 'v1alpha' | 'v1beta';
+
 export interface KeyCandidate {
   apiKey: string;
   index: number;
@@ -19,8 +21,7 @@ const TRANSIENT_COOLDOWN_MS = 15_000; // 15 seconds for 5xx / transient failures
 
 let currentIndex = 0;
 const cooldownUntil = new Map<string, number>();
-const defaultClients = new Map<string, GoogleGenAI>();
-const v1BetaClients = new Map<string, GoogleGenAI>();
+const clientCache = new Map<string, GoogleGenAI>();
 
 function splitKeyList(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -99,9 +100,9 @@ export function getKeyPoolStatus(): KeyPoolStatus {
   };
 }
 
-export function getClientForKey(apiKey: string, apiVersion?: 'v1beta'): GoogleGenAI {
-  const cache = apiVersion === 'v1beta' ? v1BetaClients : defaultClients;
-  let client = cache.get(apiKey);
+export function getClientForKey(apiKey: string, apiVersion?: GeminiApiVersion): GoogleGenAI {
+  const cacheKey = `${apiVersion ?? 'default'}:${apiKey}`;
+  let client = clientCache.get(cacheKey);
   if (!client) {
     client = new GoogleGenAI({
       apiKey,
@@ -112,7 +113,7 @@ export function getClientForKey(apiKey: string, apiVersion?: 'v1beta'): GoogleGe
         },
       },
     });
-    cache.set(apiKey, client);
+    clientCache.set(cacheKey, client);
   }
   return client;
 }
@@ -213,6 +214,14 @@ export function markKeyFailed(apiKey: string, error: unknown, keyIndex?: number,
   }
 }
 
+export function markKeyIndexFailed(keyIndex: number, reason: string): void {
+  const keys = getConfiguredApiKeys();
+  if (!Number.isInteger(keyIndex) || keyIndex < 0 || keyIndex >= keys.length) {
+    return;
+  }
+  markKeyFailed(keys[keyIndex], { message: reason }, keyIndex, keys.length);
+}
+
 export function markKeyHealthy(apiKey: string, keyIndex: number): void {
   cooldownUntil.delete(apiKey);
   currentIndex = keyIndex;
@@ -252,7 +261,7 @@ export function getOrderedCandidateKeys(): KeyCandidate[] {
 
 export async function executeWithKeyRotation<T>(
   operation: (ai: GoogleGenAI, candidate: KeyCandidate) => Promise<T>,
-  options?: { apiVersion?: 'v1beta' }
+  options?: { apiVersion?: GeminiApiVersion }
 ): Promise<{ result: T; keyIndex: number; totalKeys: number }> {
   const candidates = getOrderedCandidateKeys();
   if (candidates.length === 0) {
@@ -289,7 +298,6 @@ export async function executeWithKeyRotation<T>(
         }
       }
 
-      // Non-rotatable error or exhausted all keys
       throw error;
     }
   }

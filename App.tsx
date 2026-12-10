@@ -69,8 +69,13 @@ const App: React.FC = () => {
     const muteGainRef = useRef<GainNode | null>(null);
 
     const nextAudioStartTimeRef = useRef<number>(0);
+    const activeAudioSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+    const liveReadyRef = useRef<boolean>(false);
+    const manualCloseRef = useRef<boolean>(false);
     const currentInputTransRef = useRef<string>('');
     const currentOutputTransRef = useRef<string>('');
+    const currentInterimUserRef = useRef<string>('');
+    const currentInterimModelRef = useRef<string>('');
     const speechRecognitionRef = useRef<any>(null);
     const lastVolumeUpdateRef = useRef<number>(0);
     const chatScrollRef = useRef<HTMLDivElement>(null);
@@ -188,11 +193,14 @@ const App: React.FC = () => {
             // Convert Float32Array to 16kHz 16-bit PCM Base64 chunk
             const base64Pcm = createPcmChunk(inputData, ctx.sampleRate, 16000);
             
-            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && liveReadyRef.current) {
                 wsRef.current.send(JSON.stringify({
-                    type: 'audio',
-                    data: base64Pcm,
-                    mimeType: 'audio/pcm;rate=16000',
+                    realtimeInput: {
+                        audio: {
+                            data: base64Pcm,
+                            mimeType: 'audio/pcm;rate=16000',
+                        },
+                    },
                 }));
             }
         };
@@ -266,11 +274,18 @@ const App: React.FC = () => {
     }, [stopVideo, stopAudio]);
 
     const stopLiveSession = useCallback(() => {
+        manualCloseRef.current = true;
+        liveReadyRef.current = false;
         setStatusMessage('Deteniendo sesión...');
         if (wsRef.current) {
-            try { wsRef.current.close(); } catch (e) {}
+            try { wsRef.current.close(1000, 'user_stopped'); } catch (e) {}
             wsRef.current = null;
         }
+        activeAudioSourcesRef.current.forEach((src) => {
+            try { src.stop(); } catch (e) {}
+        });
+        activeAudioSourcesRef.current.clear();
+        nextAudioStartTimeRef.current = 0;
         cleanupMedia();
         if (outputAudioContextRef.current && outputAudioContextRef.current.state !== 'closed') {
             try { outputAudioContextRef.current.close(); } catch (e) {}
@@ -281,6 +296,8 @@ const App: React.FC = () => {
         setIsModelSpeaking(false);
         setCurrentInterimUserText('');
         setCurrentInterimModelText('');
+        currentInterimUserRef.current = '';
+        currentInterimModelRef.current = '';
         setStatusMessage('Sesión finalizada. Haz clic en "Iniciar Sesión en Vivo" para reconectar.');
     }, [cleanupMedia]);
 
@@ -334,138 +351,276 @@ const App: React.FC = () => {
             // Setup input microphone audio graph
             await setupMicrophone(audioStream);
 
-            // Step 3: Establish WebSocket connection to backend
-            const rawCustomWsUrl = ((import.meta as any).env?.VITE_LIVE_WS_URL || '').trim();
-            const isValidWsUrl = /^wss?:\/\/.+/i.test(rawCustomWsUrl);
-            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            const baseWsUrl = isValidWsUrl
-                ? rawCustomWsUrl
-                : `${protocol}//${window.location.host}/live`;
-            const separator = baseWsUrl.includes('?') ? '&' : '?';
-            const wsUrl = `${baseWsUrl}${separator}voice=${encodeURIComponent(voiceToUse)}`;
-            const ws = new WebSocket(wsUrl);
-            wsRef.current = ws;
+            // Step 3: Mint short-lived ephemeral token via /api/live-token (Vercel Serverless compatible)
+            // and connect directly to Gemini Live WebSocket with automatic key rotation on failure
+            manualCloseRef.current = false;
+            liveReadyRef.current = false;
 
-            ws.onopen = () => {
-                console.log(`WebSocket conectado a /live con voz ${voiceToUse}`);
-                setStatusMessage(`Conectado. Sincronizando sesión de audio con Gemini Live...`);
-            };
+            const connectDirectLive = async (
+                attempt: number,
+                failedKeyIndex?: number,
+                failureReason?: string
+            ): Promise<void> => {
+                if (manualCloseRef.current) return;
 
-            ws.onmessage = async (event) => {
-                try {
-                    const msg = JSON.parse(event.data);
+                setStatusMessage(
+                    attempt === 0
+                        ? `Solicitando token seguro de sesión (Voz: ${voiceToUse})...`
+                        : `Rotando API Key y reconectando sesión (intento ${attempt + 1})...`
+                );
 
-                    if (msg.type === 'session_open') {
-                        setIsLiveSessionActive(true);
-                        setIsConnecting(false);
-                        setStatusMessage(`¡Sesión activa con voz ${voiceToUse}! Puedes hablar directamente.`);
-                    } else if (msg.type === 'server_content') {
-                        // User input transcription handling
-                        if (msg.inputTranscription) {
-                            currentInputTransRef.current += msg.inputTranscription;
-                            setCurrentInterimUserText(currentInputTransRef.current);
-                        } else if (msg.interimInputTranscription) {
-                            setCurrentInterimUserText((currentInputTransRef.current + ' ' + msg.interimInputTranscription).trim());
+                const tokenRes = await fetch('/api/live-token', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        voice: voiceToUse,
+                        ...(typeof failedKeyIndex === 'number' ? { failedKeyIndex, failureReason } : {}),
+                    }),
+                });
+
+                const tokenData = await tokenRes.json().catch(() => ({}));
+                if (!tokenRes.ok || !tokenData?.token || !tokenData?.wsUrl) {
+                    throw new Error(tokenData?.error || 'No se pudo obtener el token de sesión en vivo.');
+                }
+
+                if (
+                    typeof tokenData.wsUrl !== 'string' ||
+                    !tokenData.wsUrl.startsWith('wss://generativelanguage.googleapis.com/')
+                ) {
+                    throw new Error('URL de WebSocket inválida recibida del servidor.');
+                }
+
+                const wsUrl = `${tokenData.wsUrl}?access_token=${encodeURIComponent(tokenData.token)}`;
+                const ws = new WebSocket(wsUrl);
+                wsRef.current = ws;
+                let didSetupComplete = false;
+                let isRotating = false;
+
+                ws.onopen = () => {
+                    if (manualCloseRef.current) {
+                        try { ws.close(1000); } catch (e) {}
+                        return;
+                    }
+                    setStatusMessage('Conectado. Sincronizando sesión de audio con Gemini Live...');
+                    ws.send(JSON.stringify({
+                        setup: {
+                            model: tokenData.model,
+                            generationConfig: {
+                                responseModalities: ['AUDIO'],
+                                speechConfig: {
+                                    voiceConfig: {
+                                        prebuiltVoiceConfig: { voiceName: tokenData.voice || voiceToUse },
+                                    },
+                                },
+                            },
+                            systemInstruction: {
+                                parts: [{ text: tokenData.systemInstruction }],
+                            },
+                            inputAudioTranscription: {},
+                            outputAudioTranscription: {},
+                        },
+                    }));
+                };
+
+                ws.onmessage = async (event) => {
+                    try {
+                        const rawText =
+                            typeof event.data === 'string'
+                                ? event.data
+                                : event.data instanceof Blob
+                                    ? await event.data.text()
+                                    : new TextDecoder().decode(event.data);
+
+                        const msg = JSON.parse(rawText);
+
+                        if (msg.setupComplete) {
+                            didSetupComplete = true;
+                            liveReadyRef.current = true;
+                            setIsLiveSessionActive(true);
+                            setIsConnecting(false);
+                            setStatusMessage(`¡Sesión activa con voz ${tokenData.voice || voiceToUse}! Puedes hablar directamente.`);
+                            return;
                         }
 
-                        // Model output transcription handling
-                        if (msg.outputTranscription) {
-                            currentOutputTransRef.current += msg.outputTranscription;
-                            setCurrentInterimModelText(currentOutputTransRef.current);
-                        }
+                        if (msg.serverContent) {
+                            const sc = msg.serverContent;
 
-                        // Turn completion: commit completed turn to conversation history
-                        if (msg.turnComplete) {
-                            const uText = (currentInputTransRef.current || currentInterimUserText).trim();
-                            const mText = (currentOutputTransRef.current || currentInterimModelText).trim();
-                            
-                            const newEntries: LiveTranscriptionItem[] = [];
-                            if (uText) {
-                                newEntries.push({
-                                    id: `user-${Date.now()}-${Math.random()}`,
-                                    speaker: 'user',
-                                    text: uText,
-                                    timestamp: new Date()
+                            if (sc.interrupted) {
+                                activeAudioSourcesRef.current.forEach((src) => {
+                                    try { src.stop(); } catch (e) {}
                                 });
-                            }
-                            if (mText) {
-                                newEntries.push({
-                                    id: `model-${Date.now()}-${Math.random()}`,
-                                    speaker: 'model',
-                                    text: mText,
-                                    timestamp: new Date()
-                                });
+                                activeAudioSourcesRef.current.clear();
+                                nextAudioStartTimeRef.current = 0;
+                                setIsModelSpeaking(false);
                             }
 
-                            if (newEntries.length > 0) {
-                                setLiveTranscriptions(prev => [...prev, ...newEntries]);
+                            const inputTrans = sc.inputTranscription?.text;
+                            const interimInputTrans = sc.interimInputTranscription?.text;
+                            const outputTrans = sc.outputTranscription?.text;
+
+                            if (inputTrans) {
+                                currentInputTransRef.current += inputTrans;
+                                currentInterimUserRef.current = currentInputTransRef.current;
+                                setCurrentInterimUserText(currentInputTransRef.current);
+                            } else if (interimInputTrans) {
+                                const combined = (currentInputTransRef.current + ' ' + interimInputTrans).trim();
+                                currentInterimUserRef.current = combined;
+                                setCurrentInterimUserText(combined);
                             }
 
-                            currentInputTransRef.current = '';
-                            currentOutputTransRef.current = '';
-                            setCurrentInterimUserText('');
-                            setCurrentInterimModelText('');
-                            setIsModelSpeaking(false);
-                        }
-
-                        // Audio output playback
-                        if (msg.audio && outputAudioContextRef.current) {
-                            setIsModelSpeaking(true);
-                            const audioContext = outputAudioContextRef.current;
-                            if (audioContext.state === 'suspended') {
-                                await audioContext.resume();
+                            const audioChunks: string[] = [];
+                            let modelText = outputTrans || '';
+                            if (Array.isArray(sc.modelTurn?.parts)) {
+                                for (const part of sc.modelTurn.parts) {
+                                    if (part?.inlineData?.data) {
+                                        audioChunks.push(part.inlineData.data);
+                                    }
+                                    if (part?.text && !modelText.includes(part.text)) {
+                                        modelText = (modelText ? modelText + ' ' : '') + part.text;
+                                    }
+                                }
                             }
-                            nextAudioStartTimeRef.current = Math.max(nextAudioStartTimeRef.current, audioContext.currentTime);
-                            const audioBuffer = await decodeAudioData(decode(msg.audio), audioContext, 24000, 1);
-                            const source = audioContext.createBufferSource();
-                            source.buffer = audioBuffer;
-                            source.connect(outputGainNode);
-                            source.start(nextAudioStartTimeRef.current);
-                            nextAudioStartTimeRef.current += audioBuffer.duration;
 
-                            source.onended = () => {
-                                if (audioContext.currentTime >= nextAudioStartTimeRef.current - 0.1) {
+                            if (modelText) {
+                                currentOutputTransRef.current += modelText;
+                                currentInterimModelRef.current = currentOutputTransRef.current;
+                                setCurrentInterimModelText(currentOutputTransRef.current);
+                            }
+
+                            if (audioChunks.length > 0 && outputAudioContextRef.current) {
+                                setIsModelSpeaking(true);
+                                const audioContext = outputAudioContextRef.current;
+                                if (audioContext.state === 'suspended') {
+                                    await audioContext.resume();
+                                }
+                                for (const chunkBase64 of audioChunks) {
+                                    nextAudioStartTimeRef.current = Math.max(
+                                        nextAudioStartTimeRef.current,
+                                        audioContext.currentTime
+                                    );
+                                    const audioBuffer = await decodeAudioData(
+                                        decode(chunkBase64),
+                                        audioContext,
+                                        24000,
+                                        1
+                                    );
+                                    const source = audioContext.createBufferSource();
+                                    source.buffer = audioBuffer;
+                                    source.connect(outputGainNode);
+                                    activeAudioSourcesRef.current.add(source);
+                                    source.start(nextAudioStartTimeRef.current);
+                                    nextAudioStartTimeRef.current += audioBuffer.duration;
+
+                                    source.onended = () => {
+                                        activeAudioSourcesRef.current.delete(source);
+                                        if (
+                                            activeAudioSourcesRef.current.size === 0 &&
+                                            audioContext.currentTime >= nextAudioStartTimeRef.current - 0.1
+                                        ) {
+                                            setIsModelSpeaking(false);
+                                        }
+                                    };
+                                }
+                            }
+
+                            if (sc.turnComplete) {
+                                const uText = (currentInputTransRef.current || currentInterimUserRef.current).trim();
+                                const mText = (currentOutputTransRef.current || currentInterimModelRef.current).trim();
+
+                                const newEntries: LiveTranscriptionItem[] = [];
+                                if (uText) {
+                                    newEntries.push({
+                                        id: `user-${Date.now()}-${Math.random()}`,
+                                        speaker: 'user',
+                                        text: uText,
+                                        timestamp: new Date(),
+                                    });
+                                }
+                                if (mText) {
+                                    newEntries.push({
+                                        id: `model-${Date.now()}-${Math.random()}`,
+                                        speaker: 'model',
+                                        text: mText,
+                                        timestamp: new Date(),
+                                    });
+                                }
+
+                                if (newEntries.length > 0) {
+                                    setLiveTranscriptions((prev) => [...prev, ...newEntries]);
+                                }
+
+                                currentInputTransRef.current = '';
+                                currentOutputTransRef.current = '';
+                                currentInterimUserRef.current = '';
+                                currentInterimModelRef.current = '';
+                                setCurrentInterimUserText('');
+                                setCurrentInterimModelText('');
+                                if (activeAudioSourcesRef.current.size === 0) {
                                     setIsModelSpeaking(false);
                                 }
-                            };
+                            }
                         }
-                    } else if (msg.type === 'error') {
-                        console.error('Error de sesión en vivo recibido:', msg.message);
-                        setStatusMessage(`Aviso: ${msg.message}`);
-                        setPermissionError(msg.message);
-                    } else if (msg.type === 'session_closed') {
-                        setIsLiveSessionActive(false);
-                        setIsConnecting(false);
-                        const closeReason = msg.reason || 'La conexión fue cerrada por el servidor.';
-                        setStatusMessage(`Sesión cerrada: ${closeReason}`);
-                        setPermissionError(closeReason);
-                        cleanupMedia();
+                    } catch (e) {
+                        console.error('Error al procesar mensaje de Gemini Live:', e);
                     }
-                } catch (e) {
-                    console.error('Error al procesar mensaje de WebSocket:', e);
-                }
+                };
+
+                ws.onerror = (err) => {
+                    console.error('Error de WebSocket directo con Gemini Live:', err);
+                };
+
+                ws.onclose = (ev) => {
+                    liveReadyRef.current = false;
+                    if (manualCloseRef.current || isRotating) return;
+
+                    const reason = ev.reason || '';
+                    const totalKeys = typeof tokenData.totalKeys === 'number' ? tokenData.totalKeys : 1;
+                    const looksRotatable =
+                        !didSetupComplete ||
+                        [1007, 1008, 1011, 1013].includes(ev.code) ||
+                        /quota|resource_exhausted|api key|rate limit|unavailable|overloaded/i.test(reason);
+
+                    if (looksRotatable && attempt + 1 < totalKeys) {
+                        isRotating = true;
+                        void connectDirectLive(
+                            attempt + 1,
+                            tokenData.keyIndex,
+                            reason || `ws_close_${ev.code}`
+                        ).catch((retryErr: any) => {
+                            setIsLiveSessionActive(false);
+                            setIsConnecting(false);
+                            const errMsg = retryErr?.message || 'No se pudo reconectar con otra API Key.';
+                            setStatusMessage(`Sesión cerrada: ${errMsg}`);
+                            setPermissionError(errMsg);
+                            cleanupMedia();
+                        });
+                        return;
+                    }
+
+                    setIsLiveSessionActive(false);
+                    setIsConnecting(false);
+                    if (ev.code !== 1000) {
+                        const closeMsg = reason || `Conexión cerrada por Gemini Live (código ${ev.code}).`;
+                        setStatusMessage(`Sesión cerrada: ${closeMsg}`);
+                        setPermissionError(closeMsg);
+                    } else {
+                        setStatusMessage('Conexión con Gemini Live finalizada.');
+                    }
+                    cleanupMedia();
+                };
             };
 
-            ws.onerror = (err) => {
-                console.error('Error de WebSocket:', err);
-                setIsConnecting(false);
-                setStatusMessage('Error al conectar por WebSocket con el servidor.');
-            };
-
-            ws.onclose = () => {
-                setIsLiveSessionActive(false);
-                setIsConnecting(false);
-                setStatusMessage('Conexión con el servidor finalizada.');
-                cleanupMedia();
-            };
+            await connectDirectLive(0);
 
         } catch (error: any) {
             console.error('Error general al iniciar sesión en vivo:', error);
+            liveReadyRef.current = false;
             setIsConnecting(false);
             setStatusMessage('No se pudo completar la conexión.');
             setPermissionError(error.message || String(error));
+            cleanupMedia();
         }
-    }, [cleanupMedia, setupMicrophone, selectedVoice, currentInterimUserText, currentInterimModelText]);
+    }, [cleanupMedia, setupMicrophone, selectedVoice]);
 
     const handleVoiceChange = useCallback((newVoice: string) => {
         setSelectedVoice(newVoice);
@@ -511,7 +666,7 @@ const App: React.FC = () => {
 
             ctx.drawImage(video, 0, 0, width, height);
             canvas.toBlob((blob) => {
-                if (blob && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+                if (blob && wsRef.current && wsRef.current.readyState === WebSocket.OPEN && liveReadyRef.current) {
                     const reader = new FileReader();
                     reader.onload = () => {
                         const result = reader.result as string;
@@ -519,9 +674,12 @@ const App: React.FC = () => {
                             const base64Data = result.split(',')[1];
                             if (base64Data) {
                                 wsRef.current?.send(JSON.stringify({
-                                    type: 'video',
-                                    data: base64Data,
-                                    mimeType: 'image/jpeg',
+                                    realtimeInput: {
+                                        video: {
+                                            data: base64Data,
+                                            mimeType: 'image/jpeg',
+                                        },
+                                    },
                                 }));
                             }
                         }

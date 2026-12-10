@@ -1,10 +1,17 @@
 # english-teacher
 
-Aplicación multimodal con chat de texto (búsqueda web y análisis de URLs) y sesión en vivo por voz/video usando Gemini API, con **rotación automática de múltiples API Keys** en caso de error o cuota agotada (`429`, clave inválida, errores temporales) y lista para desplegar en **Vercel**.
+Aplicación multimodal con chat de texto (búsqueda web y análisis de URLs) y sesión en vivo por voz/video usando Gemini Live API, con **rotación automática de múltiples API Keys** y **100% compatible con Vercel Serverless** (sin necesidad de un servidor WebSocket propio).
 
-## Configuración de múltiples API Keys (rotación automática)
+## Cómo funciona la sesión en vivo en Vercel (sin servidor WebSocket)
 
-El servidor carga automáticamente todas las claves disponibles desde las variables de entorno (nunca expuestas al navegador) y rota a la siguiente clave cuando alguna falla o alcanza su límite de cuota:
+1. El navegador llama a `POST /api/live-token` (Vercel Serverless Function).
+2. El servidor usa el pool de claves (`GEMINI_API_KEYS` / `GEMINI_API_KEY_*`) para emitir un **token efímero de un solo uso** (`ai.authTokens.create`) restringido al modelo, voz e instrucciones del sistema — sin exponer nunca tus API Keys maestras.
+3. El navegador abre la conexión WebSocket **directamente contra Google Gemini Live** usando únicamente ese token efímero.
+4. Si una clave falla o agota su cuota (`429`), el servidor rota automáticamente a la siguiente clave disponible.
+
+## Configuración de múltiples API Keys
+
+En **Vercel → Settings → Environment Variables** (o en tu `.env` local), configura tus claves usando cualquiera de estos formatos:
 
 - **Opción 1 (recomendada):** `GEMINI_API_KEYS` separadas por coma:
   ```env
@@ -18,16 +25,12 @@ El servidor carga automáticamente todas las claves disponibles desde las variab
   ```
 - **Opción 3:** Clave única tradicional (`GEMINI_API_KEY`).
 
-Puedes combinar cualquiera de estas opciones; las claves duplicadas se omiten automáticamente.
-
 ## Deploy en Vercel
 
-1. Importa este repositorio (`dracero/english-teacher`) en [Vercel](https://vercel.com/new).
-2. Vercel detectará `vercel.json` automáticamente (`vite build` + Serverless Functions en `/api/chat` y `/api/health`).
-3. En **Settings → Environment Variables**, agrega `GEMINI_API_KEYS` (o `GEMINI_API_KEY_1`, `GEMINI_API_KEY_2`, ...).
-4. Haz clic en **Deploy**.
-
-> **Nota sobre la sesión en vivo (`/live`):** El chat de texto (`/api/chat`) y el estado (`/api/health`) funcionan de forma nativa en Vercel Serverless Functions. Como Vercel Serverless no mantiene conexiones WebSocket persistentes, si deseas usar el modo de voz/video en vivo desde tu deploy en Vercel, despliega `server.ts` en un host compatible con WebSockets (como Cloud Run, Render o Railway) y configura la variable `VITE_LIVE_WS_URL` (por ejemplo, `wss://tu-backend.run.app/live`) en Vercel.
+1. Importa `dracero/english-teacher` en [Vercel](https://vercel.com/new).
+2. Vercel detectará `vercel.json` automáticamente (`vite build` + Serverless Functions en `/api/chat`, `/api/live-token` y `/api/health`).
+3. Agrega `GEMINI_API_KEYS` (o `GEMINI_API_KEY_1`, `GEMINI_API_KEY_2`, ...) en Environment Variables.
+4. Haz clic en **Deploy**. Tanto el chat como el modo en vivo (voz + cámara/pantalla) funcionarán directamente en Vercel.
 
 ## Desarrollo local
 

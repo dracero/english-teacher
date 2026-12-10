@@ -18,6 +18,7 @@ import {
   markKeyHealthy,
 } from './lib/geminiKeyPool';
 import { generateChatResponse } from './lib/chatService';
+import { createLiveEphemeralToken } from './lib/liveTokenService';
 
 // Ensure global WebSocket exists in Node runtime environment
 if (!(globalThis as any).WebSocket) {
@@ -59,6 +60,27 @@ async function startServer() {
       const httpStatus = status && status >= 400 && status < 600 ? status : 500;
       return res.status(httpStatus).json({
         error: message || 'Error interno del servidor.',
+      });
+    }
+  });
+
+  // Server-side ephemeral token endpoint for Vercel-compatible direct Gemini Live WebSockets
+  app.post('/api/live-token', async (req, res) => {
+    try {
+      const { voice, failedKeyIndex, failureReason } = req.body ?? {};
+      const payload = await createLiveEphemeralToken({
+        voice: typeof voice === 'string' ? voice : undefined,
+        failedKeyIndex: typeof failedKeyIndex === 'number' ? failedKeyIndex : undefined,
+        failureReason: typeof failureReason === 'string' ? failureReason.slice(0, 200) : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(payload);
+    } catch (error: unknown) {
+      console.error('Error en /api/live-token:', error);
+      const { status, message } = extractErrorInfo(error);
+      const httpStatus = status && status >= 400 && status < 600 ? status : 500;
+      return res.status(httpStatus).json({
+        error: message || 'No se pudo generar el token de sesión en vivo.',
       });
     }
   });
