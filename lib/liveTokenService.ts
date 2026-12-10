@@ -1,5 +1,5 @@
 import { Modality } from '@google/genai';
-import { executeWithKeyRotation, markKeyIndexFailed } from './geminiKeyPool';
+import { executeWithKeyRotation, markKeyIndexFailed } from './geminiKeyPool.js';
 
 export const ALLOWED_LIVE_VOICES = ['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir'] as const;
 

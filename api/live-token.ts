@@ -1,5 +1,5 @@
-import { createLiveEphemeralToken } from '../lib/liveTokenService';
-import { extractErrorInfo } from '../lib/geminiKeyPool';
+import { createLiveEphemeralToken } from '../lib/liveTokenService.js';
+import { extractErrorInfo } from '../lib/geminiKeyPool.js';
 
 interface VercelRequest {
   method?: string;

@@ -1,5 +1,5 @@
-import { generateChatResponse } from '../lib/chatService';
-import { extractErrorInfo } from '../lib/geminiKeyPool';
+import { generateChatResponse } from '../lib/chatService.js';
+import { extractErrorInfo } from '../lib/geminiKeyPool.js';
 
 interface VercelRequest {
   method?: string;

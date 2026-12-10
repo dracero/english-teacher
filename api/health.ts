@@ -1,4 +1,4 @@
-import { getKeyPoolStatus } from '../lib/geminiKeyPool';
+import { getKeyPoolStatus } from '../lib/geminiKeyPool.js';
 
 interface VercelRequest {
   method?: string;

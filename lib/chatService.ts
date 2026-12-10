@@ -1,4 +1,4 @@
-import { executeWithKeyRotation, isQuotaOrRateLimitError, extractErrorInfo } from './geminiKeyPool';
+import { executeWithKeyRotation, isQuotaOrRateLimitError, extractErrorInfo } from './geminiKeyPool.js';
 
 export interface ChatRequestInput {
   message: string;

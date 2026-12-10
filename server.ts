@@ -16,9 +16,9 @@ import {
   isRotatableError,
   markKeyFailed,
   markKeyHealthy,
-} from './lib/geminiKeyPool';
-import { generateChatResponse } from './lib/chatService';
-import { createLiveEphemeralToken } from './lib/liveTokenService';
+} from './lib/geminiKeyPool.js';
+import { generateChatResponse } from './lib/chatService.js';
+import { createLiveEphemeralToken } from './lib/liveTokenService.js';
 
 // Ensure global WebSocket exists in Node runtime environment
 if (!(globalThis as any).WebSocket) {
